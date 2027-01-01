@@ -1645,7 +1645,8 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     weather: persisted.weather,
     marks: persisted.marks,
     tileMode: "styled", // styled | standard | offline
-    gps: null, // { lat, lng, accuracy, farFromCity, useAsAnchor }
+    gps: null, // { lat, lng, accuracy, farFromCity, useAsAnchor, appliedAt }
+    gpsWatchId: null,
     gpsRequestSeq: 0,
     tileErrorStreak: 0,
     lastCopyFallbackText: ""
@@ -1854,11 +1855,120 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     return haversineMeters(anc.lat, anc.lng, poi.lat, poi.lng);
   }
 
+  const GPS_MAX_ACCURACY_M = 400;
+  const GPS_FAR_CITY_M = 38000;
+  const GPS_THROTTLE_DIST_M = 25;
+  const GPS_THROTTLE_MS = 15000;
+
+  function getTileModeButtonLabel(mode) {
+    if (mode === "standard") return "原色";
+    if (mode === "offline") return "离线";
+    return "冷银";
+  }
+
+  function evaluateGpsFix(rawLat, rawLng, rawAcc, prevGps, nowMs, opts) {
+    if (!Number.isFinite(rawLat) || !Number.isFinite(rawLng)) {
+      return { status: "invalid", shouldStopWatch: false, shouldUpdateMarker: false, shouldRefresh: false };
+    }
+    const cfg = opts || {};
+    const convertWgs84 = cfg.convertWgs84 !== undefined ? cfg.convertWgs84 : Boolean(PROVIDER.convertWgs84Gps);
+    const origin = cfg.origin || ORIGIN;
+    const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const parsedAcc = Number(rawAcc);
+    const acc = (Number.isFinite(parsedAcc) && parsedAcc > 0) ? parsedAcc : 50;
+    const [lat, lng] = convertWgs84 ? wgs84ToGcj02(rawLat, rawLng) : [rawLat, rawLng];
+    const distToOrigin = haversineMeters(origin.lat, origin.lng, lat, lng);
+    const hasValidPrev = Boolean(
+      prevGps && prevGps.useAsAnchor && !prevGps.farFromCity &&
+      Number.isFinite(prevGps.lat) && Number.isFinite(prevGps.lng)
+    );
+
+    if (distToOrigin > GPS_FAR_CITY_M && (acc <= GPS_MAX_ACCURACY_M || (distToOrigin - acc) > GPS_FAR_CITY_M)) {
+      return {
+        status: "far",
+        lat,
+        lng,
+        accuracy: acc,
+        distToOrigin,
+        farFromCity: true,
+        useAsAnchor: false,
+        appliedAt: ts,
+        hasValidPrev,
+        shouldStopWatch: true,
+        shouldUpdateMarker: true,
+        shouldRefresh: true
+      };
+    }
+
+    if (acc > GPS_MAX_ACCURACY_M) {
+      return {
+        status: "low_accuracy",
+        lat,
+        lng,
+        accuracy: acc,
+        distToOrigin,
+        farFromCity: false,
+        useAsAnchor: false,
+        appliedAt: ts,
+        hasValidPrev,
+        shouldStopWatch: false,
+        shouldUpdateMarker: false,
+        shouldRefresh: false
+      };
+    }
+
+    if (hasValidPrev && Number.isFinite(prevGps.appliedAt)) {
+      const movedMeters = haversineMeters(prevGps.lat, prevGps.lng, lat, lng);
+      const elapsedMs = Math.max(0, ts - prevGps.appliedAt);
+      if (movedMeters < GPS_THROTTLE_DIST_M && elapsedMs < GPS_THROTTLE_MS) {
+        return {
+          status: "throttled",
+          lat,
+          lng,
+          accuracy: acc,
+          distToOrigin,
+          movedMeters,
+          elapsedMs,
+          farFromCity: false,
+          useAsAnchor: true,
+          appliedAt: prevGps.appliedAt,
+          hasValidPrev: true,
+          shouldStopWatch: false,
+          shouldUpdateMarker: true,
+          shouldRefresh: false
+        };
+      }
+    }
+
+    return {
+      status: "accept",
+      lat,
+      lng,
+      accuracy: acc,
+      distToOrigin,
+      farFromCity: false,
+      useAsAnchor: true,
+      appliedAt: ts,
+      hasValidPrev,
+      shouldStopWatch: false,
+      shouldUpdateMarker: true,
+      shouldRefresh: true
+    };
+  }
+
   // Expose testable API for Node / Browser verification
   global.__TRIP_ENGINE_API__ = {
     computeOptimalTransit,
     computeItineraryLegs,
     buildTransitNavUrl,
+    evaluateGpsFix,
+    getTileModeButtonLabel,
+    GPS_CONFIG: {
+      maxAccuracyM: GPS_MAX_ACCURACY_M,
+      farCityM: GPS_FAR_CITY_M,
+      throttleDistM: GPS_THROTTLE_DIST_M,
+      throttleMs: GPS_THROTTLE_MS
+    },
     getAnchor,
     buildDetailHtml,
     buildNavUrls,
@@ -2055,6 +2165,7 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     const mapEl = document.getElementById("map");
     const banner = document.getElementById("offlineBanner");
     const toggleBtn = document.getElementById("btnMapTileToggle");
+    const toggleLabel = getTileModeButtonLabel(mode);
 
     if (activeTileLayer) {
       map.removeLayer(activeTileLayer);
@@ -2065,21 +2176,23 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     }
     mapEl.classList.remove("y2k-silver-tiles", "offline-vector-mode");
     banner.classList.remove("show");
-    toggleBtn.classList.remove("active");
+    if (toggleBtn) {
+      toggleBtn.classList.remove("active");
+      toggleBtn.textContent = toggleLabel;
+      toggleBtn.setAttribute("aria-label", "切换图层（当前：" + toggleLabel + "）");
+    }
 
     if (mode === "offline") {
       ensureOfflineVectorLayer().addTo(map);
       mapEl.classList.add("offline-vector-mode");
       banner.classList.add("show");
-      toggleBtn.classList.add("active");
-      toggleBtn.textContent = "";
+      if (toggleBtn) toggleBtn.classList.add("active");
       if (!isAutoFallback) showToast(t("offline_mode_on", "已切离线矢量轮廓层"));
     } else {
       const cfg = (PROVIDER.layers && (PROVIDER.layers[mode] || PROVIDER.layers.styled)) || null;
       activeTileLayer = createTileLayer(cfg);
       if (activeTileLayer) activeTileLayer.addTo(map);
       if (cfg && cfg.cssClass) mapEl.classList.add(cfg.cssClass);
-      toggleBtn.textContent = mode === "styled" ? "" : "";
       if (isAutoFallback === false) {
         showToast(mode === "styled" ? "已切回：Y2K 清透冷银街道层" : "已切至：高德原色标准街道层");
       }
@@ -2618,6 +2731,20 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     );
   }
 
+  let lastDetailHtml = "";
+  let lastDetailTarget = null;
+
+  function restoreScrollSafely(body, prevScrollTop, poiId) {
+    body.scrollTop = prevScrollTop;
+    if (prevScrollTop > 0 && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (state.selectedId === poiId && body.isConnected && body.scrollTop === 0) {
+          body.scrollTop = prevScrollTop;
+        }
+      });
+    }
+  }
+
   function renderActiveDetailIfOpen() {
     if (!state.selectedId || !POI_BY_ID[state.selectedId]) return;
     const poi = POI_BY_ID[state.selectedId];
@@ -2628,16 +2755,26 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
       const body = document.getElementById("desktopInspectorBody");
       const tag = document.getElementById("inspectorAreaTag");
       if (insp && insp.classList.contains("open") && body) {
-        body.innerHTML = html;
         if (tag) tag.textContent = poi.id.toUpperCase() + " · " + poi.name;
+        if (lastDetailTarget === body && lastDetailHtml === html) return;
+        const prevScrollTop = body.scrollTop;
+        body.innerHTML = html;
+        lastDetailTarget = body;
+        lastDetailHtml = html;
+        restoreScrollSafely(body, prevScrollTop, poi.id);
       }
     } else {
       const drawer = document.getElementById("mobileDrawer");
       const body = document.getElementById("mobileDrawerBody");
       const tag = document.getElementById("mobileDrawerTag");
       if (drawer && drawer.classList.contains("open") && body) {
-        body.innerHTML = html;
         if (tag) tag.textContent = poi.id.toUpperCase() + " · " + poi.name;
+        if (lastDetailTarget === body && lastDetailHtml === html) return;
+        const prevScrollTop = body.scrollTop;
+        body.innerHTML = html;
+        lastDetailTarget = body;
+        lastDetailHtml = html;
+        restoreScrollSafely(body, prevScrollTop, poi.id);
       }
     }
   }
@@ -2650,7 +2787,7 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
       const insp = document.getElementById("desktopInspector");
       const body = document.getElementById("desktopInspectorBody");
       const tag = document.getElementById("inspectorAreaTag");
-      if (body) { body.innerHTML = html; body.scrollTop = 0; }
+      if (body) { body.innerHTML = html; body.scrollTop = 0; lastDetailTarget = body; lastDetailHtml = html; }
       if (tag) tag.textContent = poi.id.toUpperCase() + " · " + poi.name;
       if (insp) {
         insp.classList.add("open");
@@ -2662,7 +2799,7 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
       const body = document.getElementById("mobileDrawerBody");
       const tag = document.getElementById("mobileDrawerTag");
       const peek = document.getElementById("mobileMapPeek");
-      if (body) { body.innerHTML = html; body.scrollTop = 0; }
+      if (body) { body.innerHTML = html; body.scrollTop = 0; lastDetailTarget = body; lastDetailHtml = html; }
       if (tag) tag.textContent = poi.id.toUpperCase() + " · " + poi.name;
       if (drawer) {
         drawer.classList.add("open");
@@ -2967,8 +3104,11 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
 
   // ===== GPS ENGINE (Race-Condition Safe + Out-Of-City Friendly - Codex C-P2-3) =====
   function updateOriginUi() {
-    const select = document.getElementById("originSelect");
-    if (select) select.innerHTML = originOptions();
+    const optsHtml = originOptions();
+    document.querySelectorAll("[data-origin-select]").forEach((sel) => {
+      sel.innerHTML = optsHtml;
+      sel.value = state.originId;
+    });
     const route = document.getElementById("routeAddress");
     const preset = DATA.transitEngine.originPresets.find((p) => p.id === state.originId);
     if (route) route.textContent = DATA.transitEngine.routeHost + '/' + state.view + '?' + (preset ? preset.urlSlug : 'from=gps');
@@ -2977,6 +3117,29 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     state.gpsRequestSeq++;
     if (state.gpsWatchId != null && navigator.geolocation) navigator.geolocation.clearWatch(state.gpsWatchId);
     state.gpsWatchId = null;
+  }
+  function updateGpsMarker(lat, lng, acc) {
+    if (gpsMarker) {
+      gpsMarker.setLatLng([lat, lng]);
+    } else {
+      gpsMarker = L.marker([lat, lng], {
+        icon: L.divIcon({ className: "sw-pin", html: '<div class="pin-gps"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }),
+        zIndexOffset: 800
+      }).addTo(map);
+    }
+    const radius = Math.max(15, acc);
+    if (gpsAccuracyCircle) {
+      gpsAccuracyCircle.setLatLng([lat, lng]);
+      gpsAccuracyCircle.setRadius(radius);
+    } else {
+      gpsAccuracyCircle = L.circle([lat, lng], {
+        radius,
+        color: "#2563EB",
+        fillColor: "#60A5FA",
+        fillOpacity: 0.14,
+        weight: 1.5
+      }).addTo(map);
+    }
   }
   document.addEventListener("change", (e) => {
     if (!e.target.matches("[data-origin-select]")) return;
@@ -3008,62 +3171,106 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
 
   function requestGpsLocation() {
     if (!navigator.geolocation) {
+      updateOriginUi();
       showToast("当前浏览器不支持定位，继续按大本营算距");
       return;
     }
     stopGpsWatch();
     const reqId = ++state.gpsRequestSeq;
-    let firstFix = true;
+    let announcedActiveGps = false;
+    let lowAccToastShown = false;
+    let stopRequestedSync = false;
     const txt = document.getElementById("gpsBtnText");
     if (txt) txt.textContent = "定位中…";
 
-    state.gpsWatchId = navigator.geolocation.watchPosition(
+    const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         if (reqId !== state.gpsRequestSeq) return; // Discard stale callback
-        const rawLat = pos.coords.latitude;
-        const rawLng = pos.coords.longitude;
-        const acc = Number(pos.coords.accuracy) || 50;
-        const [lat, lng] = PROVIDER.convertWgs84Gps ? wgs84ToGcj02(rawLat, rawLng) : [rawLat, rawLng];
-        const distToOrigin = haversineMeters(ORIGIN.lat, ORIGIN.lng, lat, lng);
-        const farFromCity = distToOrigin > 50000;
+        const res = evaluateGpsFix(
+          pos && pos.coords ? pos.coords.latitude : NaN,
+          pos && pos.coords ? pos.coords.longitude : NaN,
+          pos && pos.coords ? pos.coords.accuracy : NaN,
+          state.gps,
+          Date.now()
+        );
+        if (res.status === "invalid") return;
 
-        state.gps = { lat, lng, accuracy: acc, farFromCity, useAsAnchor: !farFromCity };
-        state.originId = farFromCity ? "hotel" : "gps";
+        if (res.status === "low_accuracy") {
+          if (!res.hasValidPrev) {
+            if (state.originId === "gps") state.originId = "hotel";
+            updateGpsUi();
+            updateOriginUi();
+            if (!lowAccToastShown) {
+              lowAccToastShown = true;
+              showToast("当前室内/基站定位精度低（±" + Math.round(res.accuracy) + "m），已保持原出发点算距，到室外空旷处再试", 4200);
+            }
+          }
+          return;
+        }
 
-        // Render GPS pin & true accuracy circle
-        if (gpsMarker) map.removeLayer(gpsMarker);
-        if (gpsAccuracyCircle) map.removeLayer(gpsAccuracyCircle);
-        gpsMarker = L.marker([lat, lng], {
-          icon: L.divIcon({ className: "sw-pin", html: '<div class="pin-gps"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }),
-          zIndexOffset: 800
-        }).addTo(map);
-        gpsAccuracyCircle = L.circle([lat, lng], {
-          radius: Math.max(15, acc),
-          color: "#2563EB",
-          fillColor: "#60A5FA",
-          fillOpacity: 0.14,
-          weight: 1.5
-        }).addTo(map);
+        if (res.status === "far") {
+          stopRequestedSync = true;
+          stopGpsWatch();
+          state.gps = {
+            lat: res.lat,
+            lng: res.lng,
+            accuracy: res.accuracy,
+            farFromCity: true,
+            useAsAnchor: false,
+            appliedAt: res.appliedAt
+          };
+          state.originId = "hotel";
+          updateGpsMarker(res.lat, res.lng, res.accuracy);
+          updateGpsUi();
+          refreshAllViews();
 
+          const cityName = META.cityName || "目的地";
+          const basePreset = (DATA.transitEngine.originPresets || []).find((p) => p.id === state.originId) ||
+            (DATA.transitEngine.originPresets || [])[0];
+          const baseLabel = (basePreset && (basePreset.shortLabel || basePreset.label)) || ORIGIN.shortName || "大本营";
+          const distText = formatDist(res.distToOrigin, "");
+          const farBanner = document.getElementById("gpsFarBanner");
+          const farText = document.getElementById("gpsFarText");
+          if (farText) farText.textContent = "当前距大本营约 " + distText + "，已自动保持" + baseLabel + "算距";
+          if (farBanner) farBanner.classList.add("show");
+          showToast("当前距大本营约 " + distText + "（未到" + cityName + "），已保持" + baseLabel + "算距，到" + cityName + "后再切实时定位", 4500);
+          return;
+        }
+
+        if (res.status === "throttled") {
+          updateGpsMarker(res.lat, res.lng, res.accuracy);
+          return;
+        }
+
+        state.gps = {
+          lat: res.lat,
+          lng: res.lng,
+          accuracy: res.accuracy,
+          farFromCity: false,
+          useAsAnchor: true,
+          appliedAt: res.appliedAt
+        };
+        state.originId = "gps";
+        updateGpsMarker(res.lat, res.lng, res.accuracy);
         updateGpsUi();
         refreshAllViews();
 
-        if (!firstFix) return;
-        firstFix = false;
-        if (farFromCity) {
-          const farBanner = document.getElementById("gpsFarBanner");
-          const farText = document.getElementById("gpsFarText");
-          if (farText) farText.textContent = "当前距大本营约 " + formatDist(distToOrigin, "") + "，已自动保持大本营算距";
-          if (farBanner) farBanner.classList.add("show");
-          showToast("检测到当前在" + (META.cityName || "目的地") + "外（" + formatDist(distToOrigin, "") + "），已保持大本营视野");
-        } else {
-          map.flyTo([lat, lng], 16, { duration: 0.5 });
-          const accWarn = acc > 300 ? "（定位精度较低 ±" + Math.round(acc) + "m）" : "";
+        if (!announcedActiveGps) {
+          announcedActiveGps = true;
+          if (state.view === "map") {
+            map.flyTo([res.lat, res.lng], 16, { duration: 0.5 });
+          } else {
+            map.setView([res.lat, res.lng], 16, { animate: false });
+          }
+          const accWarn = res.accuracy > 250 ? "（定位精度 ±" + Math.round(res.accuracy) + "m）" : "";
           showToast("已切至当前位置实时算距" + accWarn);
         }
       },
       (err) => {
         if (reqId !== state.gpsRequestSeq) return; // Discard stale failure
+        if (!(state.gps && state.gps.useAsAnchor) && state.originId === "gps") {
+          state.originId = "hotel";
+        }
         updateGpsUi();
         const reason = err && err.code === 1 ? "定位权限被拒绝" : (err && err.code === 3 ? "定位超时" : "无法获取定位");
         const anchorMsg = (state.gps && state.gps.useAsAnchor) ? "，保留上次有效定位" : "，继续按大本营算距";
@@ -3072,6 +3279,13 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
       },
       { enableHighAccuracy: true, timeout: 9000, maximumAge: 30000 }
     );
+
+    if (stopRequestedSync || reqId !== state.gpsRequestSeq) {
+      if (watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+      state.gpsWatchId = null;
+    } else {
+      state.gpsWatchId = watchId;
+    }
   }
 
   // ===== GLOBAL REFRESH & VIEW SWITCHING =====
@@ -3464,8 +3678,13 @@ window.__TRIP_OFFLINE_VECTOR__ = {"roads":[{"n":"东城大道","p":[[22.79319,11
     }
   });
   bindClick("btnGpsKeepOrigin", () => {
+    stopGpsWatch();
+    state.originId = "hotel";
+    if (state.gps) state.gps.useAsAnchor = false;
     const farBanner = document.getElementById("gpsFarBanner");
     if (farBanner) farBanner.classList.remove("show");
+    updateGpsUi();
+    refreshAllViews();
     showToast("已保持大本营作为算距原点");
   });
   bindClick("btnCloseOverlapPicker", hideOverlapPicker);
